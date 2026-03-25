@@ -74,19 +74,16 @@ impl Registry {
         let ip = format!("{}.{}", SUBNET, self.next_ip);
         self.next_ip += 1;
 
-        // Derive deterministic keys from id (placeholder — real deploy uses wg genkey)
-        let priv_hash = hex::encode(Sha256::digest(format!("priv:{}", id).as_bytes()));
-        let pub_hash = hex::encode(Sha256::digest(format!("pub:{}", id).as_bytes()));
-        let psk_hash = hex::encode(Sha256::digest(format!("psk:{}", id).as_bytes()));
+        let (wg_private_key, wg_public_key, preshared_key) = wg_genkeys();
 
         let node = Node {
             id: id.clone(),
             name,
             platform,
             ip,
-            wg_private_key: base64_encode(&priv_hash),
-            wg_public_key: base64_encode(&pub_hash),
-            preshared_key: base64_encode(&psk_hash),
+            wg_private_key,
+            wg_public_key,
+            preshared_key,
             registered_at: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),
         };
@@ -96,33 +93,26 @@ impl Registry {
     }
 }
 
-fn base64_encode(hex_str: &str) -> String {
-    // Take first 32 bytes of hex, encode as base64-like for WG compat
-    let bytes: Vec<u8> = (0..32).map(|i| {
-        u8::from_str_radix(&hex_str[i*2..i*2+2], 16).unwrap_or(0)
-    }).collect();
-    use std::io::Write;
-    let mut out = Vec::new();
-    let _ = write!(out, "{}", base64_raw(&bytes));
-    String::from_utf8(out).unwrap()
-}
-
-fn base64_raw(data: &[u8]) -> String {
-    const CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::new();
-    for chunk in data.chunks(3) {
-        let b = match chunk.len() {
-            3 => [chunk[0], chunk[1], chunk[2]],
-            2 => [chunk[0], chunk[1], 0],
-            _ => [chunk[0], 0, 0],
-        };
-        let n = (b[0] as u32) << 16 | (b[1] as u32) << 8 | b[2] as u32;
-        out.push(CHARS[(n >> 18 & 63) as usize] as char);
-        out.push(CHARS[(n >> 12 & 63) as usize] as char);
-        if chunk.len() > 1 { out.push(CHARS[(n >> 6 & 63) as usize] as char); } else { out.push('='); }
-        if chunk.len() > 2 { out.push(CHARS[(n & 63) as usize] as char); } else { out.push('='); }
-    }
-    out
+fn wg_genkeys() -> (String, String, String) {
+    use std::process::Command;
+    let wg = std::env::var("WG_PATH").unwrap_or_else(|_| "wg".into());
+    let run = |args: &[&str]| -> String {
+        let out = Command::new(&wg).args(args).output()
+            .expect("wg not found — set WG_PATH or install wireguard-tools");
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    };
+    let priv_key = run(&["genkey"]);
+    let pub_key = {
+        let mut child = Command::new(&wg).arg("pubkey")
+            .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped())
+            .spawn().unwrap();
+        use std::io::Write;
+        child.stdin.take().unwrap().write_all(priv_key.as_bytes()).unwrap();
+        let out = child.wait_with_output().unwrap();
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    };
+    let psk = run(&["genpsk"]);
+    (priv_key, pub_key, psk)
 }
 
 #[tokio::main]
@@ -140,6 +130,7 @@ async fn main() {
         .route("/register", post(register))
         .route("/node/{id}", get(node_page))
         .route("/node/{id}/wg.conf", get(node_wg_conf))
+        .route("/node/{id}/meme.png", get(node_meme_png))
         .route("/nodes", get(list_nodes))
         .route("/downloads/{file}", get(serve_download))
         .with_state(db);
@@ -265,6 +256,7 @@ a{{color:#58a6ff}}
 
 <div class="card"><h3>VPN Config</h3>
 <a class="btn" href="/node/{id}/wg.conf">Download wg-kagenti.conf</a>
+<a class="btn" href="/node/{id}/meme.png">🐱 Download as Meme</a>
 <div class="grid" style="margin-top:1rem">
 <div><label>VPN IP</label><span>{ip}</span></div>
 <div><label>Server</label><span>{endpoint}:{port}</span></div>
@@ -297,4 +289,49 @@ async fn node_wg_conf(State(db): State<Db>, Path(id): Path<String>) -> Result<Re
         .header("content-type", "text/plain")
         .header("content-disposition", "attachment; filename=\"wg-kagenti.conf\"")
         .body(axum::body::Body::from(conf)).unwrap())
+}
+
+async fn node_meme_png(State(db): State<Db>, Path(id): Path<String>) -> Result<Response, StatusCode> {
+    let db = db.lock().unwrap();
+    let node = db.nodes.get(&id).ok_or(StatusCode::NOT_FOUND)?;
+
+    let conf = format!("[Interface]\nPrivateKey = {}\nAddress = {}/24\nDNS = 1.1.1.1\n\n[Peer]\nPublicKey = {}\nPresharedKey = {}\nEndpoint = {}:{}\nAllowedIPs = {}.0/24\nPersistentKeepalive = 25\n",
+        node.wg_private_key, node.ip, SERVER_PUB, node.preshared_key,
+        SERVER_ENDPOINT, SERVER_PORT, SUBNET);
+
+    // Generate 256×256 gradient carrier image
+    let (w, h) = (256u32, 256u32);
+    let mut img = image::RgbaImage::new(w, h);
+    for (x, y, pixel) in img.enumerate_pixels_mut() {
+        *pixel = image::Rgba([(x & 255) as u8, (y & 255) as u8, 128, 255]);
+    }
+
+    // LSB-embed: [len:4 bytes big-endian][conf bytes] into blue channel LSB
+    let data = conf.as_bytes();
+    let mut bits = Vec::with_capacity((4 + data.len()) * 8);
+    for &b in &(data.len() as u32).to_be_bytes() {
+        for i in (0..8).rev() { bits.push((b >> i) & 1); }
+    }
+    for &b in data {
+        for i in (0..8).rev() { bits.push((b >> i) & 1); }
+    }
+    for (i, bit) in bits.iter().enumerate() {
+        let x = (i as u32) % w;
+        let y = (i as u32) / w;
+        if y >= h { break; }
+        let p = img.get_pixel_mut(x, y);
+        p[2] = (p[2] & 0xFE) | bit; // blue channel LSB
+    }
+
+    // Draw meme text
+    let title = format!("WELCOME {}", node.name.to_uppercase());
+    // (text rendering requires imageproc — skip for now, just embed data)
+
+    let mut png_buf = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut png_buf, image::ImageFormat::Png).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    Ok(Response::builder()
+        .header("content-type", "image/png")
+        .header("content-disposition", format!("inline; filename=\"kagenti-{}.png\"", node.name))
+        .body(axum::body::Body::from(png_buf.into_inner())).unwrap())
 }
